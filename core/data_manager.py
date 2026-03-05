@@ -16,6 +16,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 import config
+from utils.helpers import normalize_professor_name
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +61,71 @@ class DataManager:
                 )
             """)
             conn.commit()
+
+            # Auto-migrate: add any new columns that are in config but not yet in the table
+            cursor = conn.execute("PRAGMA table_info(professors)")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+            for field in config.PROFESSOR_FIELDS:
+                if field not in existing_cols:
+                    default = "''" if field in ("created_at", "updated_at") else "'N/A'"
+                    conn.execute(
+                        f"ALTER TABLE professors ADD COLUMN {field} TEXT DEFAULT {default}"
+                    )
+                    logger.info(f"DB migration: added column '{field}' to professors table")
+            conn.commit()
+
         finally:
             conn.close()
+
+    def update_professor_fields(self, record_id: int, updates: dict) -> bool:
+        """
+        Update one or more fields for a professor by ID.
+
+        Args:
+            record_id: The primary key of the professor record.
+            updates: Dictionary of field -> new value.
+
+        Returns:
+            True if the record was updated (i.e. existed), False otherwise.
+        """
+        if not updates:
+            return False
+
+        # filter to valid columns
+        valid = set(config.PROFESSOR_FIELDS.keys())
+        filtered = {k: v for k, v in updates.items() if k in valid and k != "id"}
+        if not filtered:
+            return False
+
+        # always update timestamp
+        now = datetime.now().isoformat(timespec="seconds")
+        filtered["updated_at"] = now
+
+        set_clause = ", ".join(f"{k} = ?" for k in filtered)
+        values = list(filtered.values()) + [record_id]
+
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cursor = conn.execute(
+                f"UPDATE professors SET {set_clause} WHERE id = ?",
+                values,
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    def update_professor_field(self, record_id: int, field: str, value: str) -> bool:
+        """
+        Convenience wrapper to update a single field.
+        """
+        return self.update_professor_fields(record_id, {field: value})
 
     def add_or_update_professor(self, data: dict) -> tuple[str, int]:
         """
         Add a new professor record or update an existing one.
         Uses (name, university) as the unique key for merging.
+        If data contains '_record_id', that ID is used for precise lookup first.
 
         Args:
             data: Dictionary of professor data fields.
@@ -74,7 +133,11 @@ class DataManager:
         Returns:
             Tuple of (action: "added" or "updated", record_id: int).
         """
-        name = data.get("name", "").strip()
+        # Normalize name before storing/searching
+        raw_name = data.get("name", "").strip()
+        name = normalize_professor_name(raw_name) if raw_name else raw_name
+        if name:
+            data["name"] = name
         university = data.get("university", "").strip()
 
         if not name:
@@ -84,14 +147,35 @@ class DataManager:
         now = datetime.now().isoformat(timespec="seconds")
         data["updated_at"] = now
 
+        # Pop internal routing field (not a DB column)
+        forced_id = data.pop("_record_id", None)
+
         conn = sqlite3.connect(str(self.db_path))
         try:
-            # Check if record exists
-            cursor = conn.execute(
-                "SELECT id FROM professors WHERE name = ? AND university = ?",
-                (name, university),
-            )
-            existing = cursor.fetchone()
+            existing = None
+
+            # Priority: use explicit record ID (e.g. from Update button)
+            if forced_id:
+                cursor = conn.execute(
+                    "SELECT id FROM professors WHERE id = ?", (forced_id,)
+                )
+                existing = cursor.fetchone()
+
+            # Fallback: match by (name, university)
+            if not existing:
+                cursor = conn.execute(
+                    "SELECT id FROM professors WHERE name = ? AND university = ?",
+                    (name, university),
+                )
+                existing = cursor.fetchone()
+
+            # Also try matching by normalized original name in DB
+            if not existing and raw_name != name:
+                cursor = conn.execute(
+                    "SELECT id FROM professors WHERE name = ? AND university = ?",
+                    (raw_name, university),
+                )
+                existing = cursor.fetchone()
 
             if existing:
                 # Update existing record (merge: only update non-N/A fields)
@@ -102,6 +186,11 @@ class DataManager:
             else:
                 # Insert new record
                 data["created_at"] = now
+                # If homepage is not provided but a personal_website is,
+                # use personal_website as homepage (convenience fallback).
+                if not data.get("homepage") or data.get("homepage") in (None, "", "N/A"):
+                    if data.get("personal_website"):
+                        data["homepage"] = data.get("personal_website")
                 if "status" not in data or not data["status"]:
                     data["status"] = "Pending"
                 record_id = self._insert(conn, data)
@@ -138,9 +227,13 @@ class DataManager:
                 continue
             if field not in col_names:
                 continue
+            # 'name' is always updated so the normalized version persists
+            if field == "name":
+                if value and value != "N/A":
+                    updates[field] = value
             # Update if: new value is not N/A and not empty,
             # OR current value is N/A/empty
-            if value and value != "N/A":
+            elif value and value != "N/A":
                 updates[field] = value
             # Always update timestamps
             elif field == "updated_at":
@@ -199,15 +292,21 @@ class DataManager:
         conn = sqlite3.connect(str(self.db_path))
         try:
             conn.row_factory = sqlite3.Row
-            if university:
+            # Support querying by numeric ID as well as by name
+            if isinstance(name, int):
                 cursor = conn.execute(
-                    "SELECT * FROM professors WHERE name = ? AND university = ?",
-                    (name, university),
+                    "SELECT * FROM professors WHERE id = ?", (name,)
                 )
             else:
-                cursor = conn.execute(
-                    "SELECT * FROM professors WHERE name = ?", (name,)
-                )
+                if university:
+                    cursor = conn.execute(
+                        "SELECT * FROM professors WHERE name = ? AND university = ?",
+                        (name, university),
+                    )
+                else:
+                    cursor = conn.execute(
+                        "SELECT * FROM professors WHERE name = ?", (name,)
+                    )
             row = cursor.fetchone()
             return dict(row) if row else None
         finally:
@@ -283,14 +382,23 @@ class DataManager:
         finally:
             conn.close()
 
-    def export_to_excel(self) -> Path:
+    def export_to_excel(self, records: list[dict] | None = None) -> Path:
         """
-        Export all professor records to an Excel file with formatting.
+        Export professor records to an Excel file with formatting.
+
+        By default exports all records stored in the database, but callers
+        may supply an explicit list of record dictionaries (e.g. the data
+        currently shown in the Professor Details view).  This allows
+        exporting unsaved results or a subset of professors.
+
+        Args:
+            records: Optional list of professor dicts to export instead of
+                querying the database.
 
         Returns:
             Path to the exported Excel file.
         """
-        professors = self.get_all_professors()
+        professors = records if records is not None else self.get_all_professors()
         if not professors:
             # Create empty Excel with headers
             wb = Workbook()
@@ -304,12 +412,24 @@ class DataManager:
             return self.excel_path
 
         # Create DataFrame
+        # build DataFrame from supplied records; make sure each record is a flat dict
         df = pd.DataFrame(professors)
 
-        # Remove internal fields (starting with _ or 'id')
-        display_cols = [c for c in df.columns if not c.startswith("_") and c != "id"]
-        # Reorder columns to match config order
-        ordered_cols = [f for f in config.PROFESSOR_FIELDS if f in display_cols]
+        # Ensure all configured fields are present as columns, even if no record has a value yet.
+        # This guarantees the Excel export will include every field header.
+        for field in config.PROFESSOR_FIELDS.keys():
+            if field not in df.columns:
+                df[field] = ""
+
+        # Remove internal fields (starting with _) but keep id so user can correlate
+        display_cols = [c for c in df.columns if not c.startswith("_")]
+        # Reorder columns to match config order.  We'll put 'id' first if present.
+        ordered_cols = []
+        if "id" in display_cols:
+            ordered_cols.append("id")
+        for f in config.PROFESSOR_FIELDS:
+            if f in display_cols and f not in ordered_cols:
+                ordered_cols.append(f)
         # Add any remaining columns
         for c in display_cols:
             if c not in ordered_cols:
@@ -333,7 +453,13 @@ class DataManager:
         # Data rows
         for row_idx, (_, row) in enumerate(df.iterrows(), 2):
             for col_idx, value in enumerate(row, 1):
-                cell = ws.cell(row=row_idx, column=col_idx, value=str(value) if value else "N/A")
+                # leave genuinely empty values blank instead of inserting "N/A";
+                # the requirement is to include all fields even if they are empty.
+                if value is None or value == "" or (isinstance(value, str) and value.strip() == ""):
+                    cell_value = ""
+                else:
+                    cell_value = str(value)
+                ws.cell(row=row_idx, column=col_idx, value=cell_value)
 
         # Apply formatting
         self._apply_excel_formatting(ws, len(df) + 1)
@@ -390,6 +516,22 @@ class DataManager:
         try:
             cursor = conn.execute("SELECT COUNT(*) FROM professors")
             return cursor.fetchone()[0]
+        finally:
+            conn.close()
+
+    def delete_all_professors(self) -> int:
+        """
+        Delete all professor records from the database.
+
+        Returns:
+            The number of rows deleted.
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            cursor = conn.execute("DELETE FROM professors")
+            conn.commit()
+            # sqlite3's cursor.rowcount should report number of deleted rows
+            return cursor.rowcount if cursor.rowcount is not None else 0
         finally:
             conn.close()
 

@@ -9,10 +9,36 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+import config
 from unittest.mock import patch, MagicMock
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# bcrypt may not be installed in test environment; provide simple fake implementation
+import types
+if "bcrypt" not in sys.modules:
+    fake_bcrypt = types.SimpleNamespace()
+    # simple deterministic hash: append constant suffix
+    # support being called with str or bytes
+    def fake_hashpw(pw, salt):
+        if isinstance(pw, bytes):
+            pw_bytes = pw
+        else:
+            pw_bytes = pw.encode("utf-8")
+        return pw_bytes + b"_hashed"
+
+    fake_bcrypt.hashpw = fake_hashpw
+    fake_bcrypt.gensalt = lambda: b"fakesalt"
+    def fake_checkpw(pw, h):
+        if isinstance(pw, bytes):
+            pw_bytes = pw
+        else:
+            pw_bytes = pw.encode("utf-8")
+        return h == pw_bytes + b"_hashed"
+
+    fake_bcrypt.checkpw = fake_checkpw
+    sys.modules["bcrypt"] = fake_bcrypt
 
 
 class TestDataManager(unittest.TestCase):
@@ -39,7 +65,7 @@ class TestDataManager(unittest.TestCase):
             "name": "John Smith",
             "university": "MIT",
             "department": "Computer Science",
-            "email": "john@mit.edu",
+            "contact_email": "john@mit.edu",
         })
         self.assertEqual(action, "added")
         self.assertGreater(record_id, 0)
@@ -68,17 +94,17 @@ class TestDataManager(unittest.TestCase):
         self.dm.add_or_update_professor({
             "name": "Bob Lee",
             "university": "Harvard",
-            "email": "bob@harvard.edu",
+            "contact_email": "bob@harvard.edu",
         })
         self.dm.add_or_update_professor({
             "name": "Bob Lee",
             "university": "Harvard",
-            "email": "N/A",  # Should NOT overwrite
+            "contact_email": "N/A",  # Should NOT overwrite
             "department": "Math",
         })
         professors = self.dm.get_all_professors()
         bob = [p for p in professors if p["name"] == "Bob Lee"][0]
-        self.assertEqual(bob["email"], "bob@harvard.edu")
+        self.assertEqual(bob.get("contact_email"), "bob@harvard.edu")
         self.assertEqual(bob["department"], "Math")
 
     def test_get_all_professors(self):
@@ -96,7 +122,8 @@ class TestDataManager(unittest.TestCase):
         })
         prof = self.dm.get_professor(record_id)
         self.assertIsNotNone(prof)
-        self.assertEqual(prof["name"], "Dr. Test")
+        # "Dr." prefix is stripped by normalize_professor_name
+        self.assertEqual(prof["name"], "Test")
         self.assertEqual(prof["university"], "Oxford")
 
     def test_get_professor_nonexistent(self):
@@ -110,6 +137,7 @@ class TestDataManager(unittest.TestCase):
             "name": "Dr. Status",
             "university": "Caltech",
         })
+        # use the newly added helper method
         self.dm.update_professor_field(record_id, "status", "Contacted")
         prof = self.dm.get_professor(record_id)
         self.assertEqual(prof["status"], "Contacted")
@@ -150,6 +178,41 @@ class TestDataManager(unittest.TestCase):
         })
         path = self.dm.export_to_excel()
         self.assertTrue(Path(path).exists())
+        # verify that the generated file contains all headers defined in config
+        import openpyxl
+
+        wb = openpyxl.load_workbook(path)
+        ws = wb.active
+        headers = [cell.value for cell in ws[1]]
+        # expected header order: id first, then all configured field names
+        expected = ["id"] + list(config.PROFESSOR_FIELDS.values())
+        # headers may contain trailing None values if excel added extra columns; trim
+        headers = [h for h in headers if h is not None]
+        self.assertEqual(headers, expected)
+
+    def test_export_custom_records(self):
+        """Test that export_to_excel can take an explicit list of records.
+
+        This is useful for exporting the details view even if they haven't been
+        saved to the database yet.
+        """
+        # create a fake professor dict containing some non-database-only fields
+        record = {
+            "id": 123,
+            "name": "Temp Prof",
+            "university": "Example U",
+            "h_index": "42",
+            "draft_email": "Hello there",
+        }
+        path = self.dm.export_to_excel(records=[record])
+        self.assertTrue(Path(path).exists())
+        import openpyxl
+        wb = openpyxl.load_workbook(path)
+        ws = wb.active
+        headers = [cell.value for cell in ws[1]]
+        # should include id and draft email headers
+        self.assertIn("id", [h.lower() for h in headers if isinstance(h, str)])
+        self.assertIn(config.PROFESSOR_FIELDS.get("draft_email"), headers)
 
     def test_empty_export(self):
         """Test exporting when there are no records."""
@@ -173,6 +236,64 @@ class TestDataManager(unittest.TestCase):
         professors = self.dm.get_all_professors()
         dup_count = len([p for p in professors if p["name"] == "Dup Test"])
         self.assertEqual(dup_count, 1)
+
+    def test_update_professor_fields(self):
+        """Test updating multiple fields at once."""
+        _, rid = self.dm.add_or_update_professor({"name": "Multi", "university": "MIT"})
+        success = self.dm.update_professor_fields(rid, {"contact_email": "multi@mit.edu", "status": "Contacted"})
+        self.assertTrue(success)
+        prof = self.dm.get_professor(rid)
+        # field returned should be contact_email
+        self.assertEqual(prof.get("contact_email"), "multi@mit.edu")
+        self.assertEqual(prof["status"], "Contacted")
+
+    def test_recalc_overlap_updates(self):
+        """ProfessorResearcher.recalc_all_overlaps should update scores."""
+        # prepare two dummy professors
+        self.dm.add_or_update_professor({"name": "P1", "university": "U1"})
+        self.dm.add_or_update_professor({"name": "P2", "university": "U2"})
+        from core.professor_researcher import ProfessorResearcher
+
+        # stub _calculate_overlap to return a fixed score for testing
+        pr = ProfessorResearcher(self.dm, None)
+        def fake_calc(prof, resume):
+            return {"research_overlap_score": "0.5"}
+        pr._calculate_overlap = fake_calc
+
+        updated = pr.recalc_all_overlaps({"dummy": True})
+        self.assertEqual(updated, 2)
+        profs = self.dm.get_all_professors()
+        for prof in profs:
+            self.assertEqual(prof["research_overlap_score"], "0.5")
+
+    def test_homepage_fallback_to_personal_website(self):
+        """If only personal_website is provided, homepage should be set to it."""
+        action, rid = self.dm.add_or_update_professor({
+            "name": "Prof Home",
+            "university": "TestU",
+            "personal_website": "https://testu.edu/~home",
+        })
+        self.assertEqual(action, "added")
+        prof = self.dm.get_professor(rid)
+        self.assertEqual(prof.get("homepage"), "https://testu.edu/~home")
+        # personal_website should still remain intact
+        self.assertEqual(prof.get("personal_website"), "https://testu.edu/~home")
+
+    def test_homepage_not_overwritten_by_empty(self):
+        """Existing homepage should not be overwritten by an N/A personal_website update."""
+        _, rid = self.dm.add_or_update_professor({
+            "name": "Prof Persist",
+            "university": "TestU",
+            "homepage": "https://testu.edu/~persist",
+        })
+        # now update with a blank personal_website; homepage should stay unchanged
+        self.dm.add_or_update_professor({
+            "name": "Prof Persist",
+            "university": "TestU",
+            "personal_website": "N/A",
+        })
+        prof = self.dm.get_professor(rid)
+        self.assertEqual(prof.get("homepage"), "https://testu.edu/~persist")
 
 
 class TestUserManager(unittest.TestCase):
@@ -265,6 +386,83 @@ class TestUserManager(unittest.TestCase):
         self.um.register("diruser", "password123")
         user_dir = self.temp_dir / "users" / "diruser"
         self.assertTrue(user_dir.exists())
+
+    def test_resume_archiving(self):
+        """Resumes uploaded by a user are saved, listed, downloadable, and removable."""
+        username = "archiveuser"
+        self.um.register(username, "password123")
+        # create fake resume bytes
+        data = b"resume content"
+        filename = "cv.pdf"
+
+        path = self.um.save_resume(username, data, filename)
+        self.assertTrue(path.exists())
+
+        files = self.um.list_resumes(username)
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].name.endswith("cv.pdf"))
+
+        # delete and ensure removed
+        removed = self.um.delete_resume(username, files[0].name)
+        self.assertTrue(removed)
+        self.assertEqual(self.um.list_resumes(username), [])
+
+    def test_resume_cache_saved_and_loaded(self):
+        """Parsed resume data can be saved to cache and retrieved."""
+        username = "cacheuser"
+        self.um.register(username, "password123")
+
+        resume_data = {"name": "Alice", "skills": ["Python", "ML"], "_raw_text": "Alice..."}
+        # No cache yet
+        self.assertIsNone(self.um.get_cached_resume_data(username))
+
+        self.um.save_cached_resume_data(username, resume_data)
+        loaded = self.um.get_cached_resume_data(username)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["name"], "Alice")
+        self.assertEqual(loaded["skills"], ["Python", "ML"])
+
+    def test_resume_cache_invalidated_on_save(self):
+        """Saving a new resume file clears the parse cache."""
+        username = "cacheinv_save"
+        self.um.register(username, "password123")
+
+        # populate cache
+        self.um.save_cached_resume_data(username, {"name": "Bob"})
+        self.assertIsNotNone(self.um.get_cached_resume_data(username))
+
+        # saving a new file must invalidate the cache
+        self.um.save_resume(username, b"new file bytes", "resume2.pdf")
+        self.assertIsNone(self.um.get_cached_resume_data(username))
+
+    def test_resume_cache_invalidated_on_delete(self):
+        """Deleting a resume file clears the parse cache."""
+        username = "cacheinv_del"
+        self.um.register(username, "password123")
+
+        # archive a file so we have something to delete
+        self.um.save_resume(username, b"bytes", "cv.pdf")
+        # populate cache manually (save_resume already invalidated; re-add)
+        self.um.save_cached_resume_data(username, {"name": "Carol"})
+        self.assertIsNotNone(self.um.get_cached_resume_data(username))
+
+        # deleting the file must invalidate the cache
+        files = self.um.list_resumes(username)
+        self.um.delete_resume(username, files[0].name)
+        self.assertIsNone(self.um.get_cached_resume_data(username))
+
+    def test_list_resumes_excludes_cache_file(self):
+        """list_resumes() should not include the _resume_cache.json file."""
+        username = "listcacheuser"
+        self.um.register(username, "password123")
+
+        self.um.save_resume(username, b"bytes", "cv.pdf")
+        self.um.save_cached_resume_data(username, {"name": "Dave"})
+
+        files = self.um.list_resumes(username)
+        names = [f.name for f in files]
+        self.assertFalse(any(n == "_resume_cache.json" for n in names))
+        self.assertEqual(len(files), 1)
 
     def test_update_output_language(self):
         """Test updating user output language."""

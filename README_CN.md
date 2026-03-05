@@ -92,6 +92,18 @@ SERP_API_KEY=
 # 可选：自定义频率限制、缓存有效期等
 ```
 
+注意事项：
+- 在某些公司/校园网络或使用 HTTP 代理的环境中，对外部 LLM 服务（例如阿里 DashScope）或学术站点（例如 Google Scholar）的请求可能被代理/防火墙拦截或以不兼容的方式处理，导致连接异常（如 SSL/TLS 隧道中断）。如果你在运行时遇到类似问题，请在启动应用前设置直连：
+
+```bash
+# 让本机直连 DashScope（仅示例）
+export NO_PROXY=dashscope.aliyuncs.com
+export no_proxy=dashscope.aliyuncs.com
+```
+
+- Google Scholar 对自动化抓取非常敏感，可能会封 IP 或要求验证码。项目默认将 Google Scholar 作为**次要/可选**来源；若需要更稳定的学术数据，建议使用 Semantic Scholar 或付费的学术/搜索 API（例如 SerpAPI）。
+
+
 ### 运行
 
 ```bash
@@ -112,6 +124,7 @@ streamlit run app.py
 - 研究匹配度评分
 - 个性化套磁邮件生成
 - 更精准的教授-学生匹配
+- 上传的简历会被存档，可在页面中下载或删除
 
 ### 3. 研究单个教授
 前往"🔍 研究教授"页面，输入：
@@ -120,11 +133,17 @@ streamlit run app.py
 - **院系**（可选）
 - **个人主页 URL**（可选，可加速数据收集）
 
-### 4. 从 URL 批量研究
-前往"🌐 从 URL 研究"页面，输入院系或实验室页面 URL。系统将自动发现并研究页面上的所有教授。
+### 4. 从 URL 研究
+前往"🌐 从 URL 研究"页面，输入以下一个或多个字段：
+- **大学/院系列表页 URL** — 列出多位教授的页面（批量模式：将自动研究页面上所有教授）
+- **Staff Website URL** — 大学官方的教授个人页面
+- **个人主页 URL** — 教授自己的个人网站或实验室主页
+- **教授姓名**（可选）— 批量模式下用于过滤列表；单人模式下作为搜索种子
+
+系统使用**大学专用适配器（Adapter）**架构来优化已知院校（如 HKU）的页面解析。对于未知站点，会回退到通用启发式抓取器。HTML 提取后，**LLM 验证步骤**会根据可靠度元数据检查并修正提取到的字段，然后从 Semantic Scholar、Google Scholar 和网页搜索中补充缺失信息。
 
 ### 5. 查看与管理结果
-前往"📊 我的教授"页面：
+前往"📊 我的教授"页面。侧边栏中的 **总教授数** 本身就是一个按钮，点击数字即可跳转。
 - 在表格中查看所有已研究的教授
 - 按姓名、大学或研究方向搜索筛选
 - 更新处理状态（待处理 → 已联系 → 已回复 → 完成）
@@ -148,9 +167,14 @@ ResearcherResearcher/
 │   ├── base_collector.py        # 基类（含频率限制与缓存）
 │   ├── semantic_scholar_collector.py
 │   ├── google_scholar_collector.py
-│   ├── university_scraper.py
+│   ├── university_scraper.py    # 通用启发式大学网页抓取器
 │   ├── homepage_parser.py
-│   └── web_search_collector.py
+│   ├── web_search_collector.py
+│   └── university_adapters/     # 可扩展的大学专用适配器
+│       ├── __init__.py          # 适配器注册表 & get_adapter()
+│       ├── base_adapter.py      # 抽象基类，含字段可靠度 API
+│       ├── generic_adapter.py   # 回退适配器，封装 UniversityScraper
+│       └── hku_adapter.py       # HKU 专用适配器（示例）
 ├── llm/
 │   ├── llm_client.py            # 通义千问 (DashScope) LLM 客户端
 │   └── prompts.py               # 提示词模板

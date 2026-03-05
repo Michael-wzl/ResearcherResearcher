@@ -92,6 +92,19 @@ SERP_API_KEY=
 # Optional: Customize rate limits, cache TTL, etc.
 ```
 
+Notes:
+
+- In some corporate or campus networks (or when using an HTTP proxy), requests to external LLM services (e.g. Alibaba DashScope) or academic sites (e.g. Google Scholar) may be intercepted or handled incompatibly by the proxy/firewall, which can cause connection issues such as TLS/SSL tunnel termination. If you see connection errors when running the app, consider setting a NO_PROXY for the specific host before starting the application:
+
+```bash
+# Example: bypass proxy for DashScope
+export NO_PROXY=dashscope.aliyuncs.com
+export no_proxy=dashscope.aliyuncs.com
+```
+
+- Google Scholar is sensitive to automated scraping and may block or throttle requests. The project treats Google Scholar as a secondary/optional data source; for more robust academic data consider using Semantic Scholar, CrossRef, or paid SERP APIs (e.g. SerpAPI).
+
+
 ### Run
 
 ```bash
@@ -99,6 +112,143 @@ streamlit run app.py
 ```
 
 Open your browser at `http://localhost:8501`.
+
+---
+
+## 部署与代理设置（重要）
+
+在多用户或服务器环境中（尤其是在公司/校园网络、使用系统级 VPN 或本地代理工具时），系统和终端/服务进程可能存在不同的代理/路由配置。为避免如下问题：
+
+- 浏览器可以访问外部站点但终端/后台服务不能；
+- 代理对 TLS CONNECT 隧道造成中断，影响 LLM（DashScope）或其它 API 调用；
+
+请在部署环境中显式设置代理相关环境变量，并对需要直连的主机设置 `NO_PROXY`。下面给出常用示例（请根据你的代理类型/端口调整）：
+
+1) 临时在 shell 中设置（仅当前会话有效）
+
+```bash
+# 通过本地 SOCKS5 隧道访问外网（例如本地代理监听 127.0.0.1:9674）
+export ALL_PROXY="socks5h://127.0.0.1:9674"
+export HTTP_PROXY="http://127.0.0.1:9674"
+export HTTPS_PROXY="http://127.0.0.1:9674"
+
+# 保证 DashScope 直连（避免代理干扰 TLS）
+export NO_PROXY=dashscope.aliyuncs.com
+export no_proxy=dashscope.aliyuncs.com
+```
+
+2) systemd 服务示例（Linux 服务器）
+
+Create: `/etc/systemd/system/researcherresearcher.service`
+
+```ini
+[Unit]
+Description=ResearcherResearcher Streamlit App
+
+[Service]
+Type=simple
+User=youruser
+WorkingDirectory=/path/to/ResearcherResearcher
+Environment="ALL_PROXY=socks5h://127.0.0.1:9674"
+Environment="HTTP_PROXY=http://127.0.0.1:9674"
+Environment="HTTPS_PROXY=http://127.0.0.1:9674"
+Environment="NO_PROXY=dashscope.aliyuncs.com"
+ExecStart=/path/to/venv/bin/streamlit run /path/to/ResearcherResearcher/app.py --server.port 8501
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+然后启用并启动：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable researcherresearcher
+sudo systemctl start researcherresearcher
+```
+
+3) macOS launchd / launchctl 示例（将环境变量写入 plist）
+
+在 macOS 上用 LaunchAgent 可以在 `~/Library/LaunchAgents/` 下创建 plist，示例（`com.example.researcherresearcher.plist`）中包含 `EnvironmentVariables`：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"> 
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.researcherresearcher</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/venv/bin/streamlit</string>
+    <string>run</string>
+    <string>/path/to/ResearcherResearcher/app.py</string>
+    <string>--server.port</string>
+    <string>8501</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ALL_PROXY</key>
+    <string>socks5h://127.0.0.1:9674</string>
+    <key>HTTP_PROXY</key>
+    <string>http://127.0.0.1:9674</string>
+    <key>HTTPS_PROXY</key>
+    <string>http://127.0.0.1:9674</string>
+    <key>NO_PROXY</key>
+    <string>dashscope.aliyuncs.com</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+```
+
+加载：
+
+```bash
+launchctl load ~/Library/LaunchAgents/com.example.researcherresearcher.plist
+```
+
+4) Docker 示例
+
+Dockerfile（示例片段）
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+COPY . /app
+RUN pip install -r requirements.txt
+ENV ALL_PROXY="socks5h://127.0.0.1:9674"
+ENV HTTP_PROXY="http://127.0.0.1:9674"
+ENV HTTPS_PROXY="http://127.0.0.1:9674"
+ENV NO_PROXY="dashscope.aliyuncs.com"
+CMD ["streamlit", "run", "app.py", "--server.port", "8501"]
+```
+
+或使用 `docker run` 时传入环境变量：
+
+```bash
+docker run -e ALL_PROXY="socks5h://127.0.0.1:9674" -e NO_PROXY="dashscope.aliyuncs.com" -p 8501:8501 researcherresearcher:latest
+```
+
+5) 验证（常见排查步骤）
+
+- 在服务运行的 shell 中检查环境变量：
+  ```bash
+  env | egrep -i "proxy|no_proxy"
+  ```
+- 用 curl 验证外网连通性（通过代理与直连）：
+  ```bash
+  # 直连（应能重现超时，取决于你的网络）
+  curl -v -L 'https://scholar.google.com' --max-time 15 || true
+
+  # 通过本地 SOCKS5 代理（如果本地代理可用，应该成功）
+  curl -v -L --socks5-hostname 127.0.0.1:9674 'https://scholar.google.com' --max-time 15 || true
+  ```
+
+注意：如果你希望给 LLM（DashScope）保持直连，请务必把 DashScope 域名加入 `NO_PROXY`，否则代理可能会在 TLS 隧道阶段中断连接并导致类似 `UNEXPECTED_EOF_WHILE_READING` 的错误。
+
 
 ---
 
@@ -112,6 +262,7 @@ Navigate to "📄 Upload Resume" and upload your CV. This enables:
 - Research overlap scoring
 - Personalized cold email generation
 - Better professor-student matching
+- Archived copies of each uploaded resume can be downloaded or deleted later on the same page
 
 ### 3. Research a Professor
 Navigate to "🔍 Research Professor" and enter:
@@ -121,10 +272,16 @@ Navigate to "🔍 Research Professor" and enter:
 - **Homepage URL** (optional, speeds up data collection)
 
 ### 4. Research from URL
-Navigate to "🌐 Research from URL" and enter a department or lab page URL. The system will automatically discover and research all professors on the page.
+Navigate to "🌐 Research from URL" and enter one or more of the following fields:
+- **University / Department Listing URL** — a page that lists multiple faculty members (batch mode: all professors found will be researched)
+- **Staff Website URL** — a university staff profile page for a single professor
+- **Personal Homepage URL** — the professor's personal or lab website
+- **Professor Name** (optional) — in batch mode this filters the listing; in single-professor mode it seeds the research
+
+The system uses a **university-specific adapter** architecture to optimise parsing for known institutions (e.g. HKU). For unknown sites it falls back to a generic heuristic scraper. After HTML extraction, an **LLM validation step** checks and corrects extracted fields based on reliability metadata, then fills any remaining gaps from Semantic Scholar, Google Scholar, and web search.
 
 ### 5. View & Manage Results
-Navigate to "📊 My Professors" to:
+Navigate to "📊 My Professors" to. In the sidebar the **Total Professors** number itself is clickable – just tap the count and you’ll be taken to the page.
 - View all researched professors in a table
 - Search and filter by name, university, or research area
 - Update processing status (Pending → Contacted → Replied → Done)
@@ -148,9 +305,14 @@ ResearcherResearcher/
 │   ├── base_collector.py        # Base class with rate limiting & caching
 │   ├── semantic_scholar_collector.py
 │   ├── google_scholar_collector.py
-│   ├── university_scraper.py
+│   ├── university_scraper.py    # Generic heuristic university page scraper
 │   ├── homepage_parser.py
-│   └── web_search_collector.py
+│   ├── web_search_collector.py
+│   └── university_adapters/     # Extensible university-specific adapters
+│       ├── __init__.py          # Adapter registry & get_adapter()
+│       ├── base_adapter.py      # Abstract base with field reliability API
+│       ├── generic_adapter.py   # Fallback wrapping UniversityScraper
+│       └── hku_adapter.py       # HKU-specific adapter (example)
 ├── llm/
 │   ├── llm_client.py            # Qwen (DashScope) LLM client
 │   └── prompts.py               # Prompt templates

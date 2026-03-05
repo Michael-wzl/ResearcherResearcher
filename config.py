@@ -88,8 +88,9 @@ PROFESSOR_FIELDS = {
     "university_location": "University Location (City, State/Country)",
 
     # Links
+    "homepage": "Personal Homepage",
+    "personal_website": "Staff Website",
     "cv_link": "CV Link",
-    "personal_website": "Personal Website",
     "google_scholar_url": "Google Scholar URL",
     "contact_email": "Contact Email",
     "linkedin_url": "LinkedIn URL",
@@ -104,7 +105,7 @@ PROFESSOR_FIELDS = {
     # Research
     "research_areas": "Research Areas",
     "recent_papers": "Recent Papers (Title + Year)",
-    "academic_interest": "Accepting Students / Research Interest",
+    "academic_interest": "Research Interest Summary",
 
     # Impact
     "h_index": "h-index",

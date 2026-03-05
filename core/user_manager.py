@@ -198,6 +198,35 @@ class UserManager:
         finally:
             conn.close()
 
+    # convenience helpers used by the Streamlit app and tests
+
+    def get_user_data_paths(self, username: str) -> tuple[Path, Path]:
+        """Convenience method returning both database and excel paths.
+
+        Args:
+            username: Username whose data paths are requested.
+
+        Returns:
+            Tuple of (db_path, excel_path).
+        """
+        return self.get_user_db_path(username), self.get_user_excel_path(username)
+
+    def update_output_language(self, username: str, language: str) -> bool:
+        """Update the user's preferred output language.
+
+        Returns True if the update succeeded.
+        """
+        conn = sqlite3.connect(str(self.accounts_db_path))
+        try:
+            cursor = conn.execute(
+                "UPDATE users SET output_language = ? WHERE username = ?",
+                (language, username),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
     def update_preferences(self, username: str, preferences: dict) -> bool:
         """
         Update user preferences.
@@ -328,15 +357,158 @@ class UserManager:
                     (user_info["id"],),
                 )
 
+            # return keys matching tests: memory_type, memory_key, memory_value
             return [
                 {
-                    "type": row[0],
-                    "key": row[1],
-                    "value": row[2],
+                    "memory_type": row[0],
+                    "memory_key": row[1],
+                    "memory_value": row[2],
                     "created_at": row[3],
                 }
                 for row in cursor.fetchall()
             ]
+        finally:
+            conn.close()
+
+    def append_memory(
+        self, username: str, memory_type: str, group_key: str, value: str
+    ) -> bool:
+        """
+        Append a new memory entry (allows multiple historical records per group).
+        Unlike save_memory (INSERT OR REPLACE), this always inserts a new row by
+        combining group_key with a microsecond timestamp.
+
+        Args:
+            username: Username.
+            memory_type: Type of memory (e.g., "search_query").
+            group_key: Logical key for the group (e.g., "professor:Hubert Chan").
+                       The actual stored key will be "<group_key>@<timestamp>".
+            value: Memory value (JSON string or plain text).
+
+        Returns:
+            True if saved successfully.
+        """
+        user_info = self.get_user_info(username)
+        if not user_info:
+            return False
+
+        ts = datetime.now().isoformat(timespec="microseconds")
+        unique_key = f"{group_key}@{ts}"
+
+        conn = sqlite3.connect(str(self.accounts_db_path))
+        try:
+            conn.execute(
+                """
+                INSERT INTO user_memory (user_id, memory_type, memory_key, memory_value, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_info["id"], memory_type, unique_key, value, ts),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    def get_professor_memories(
+        self, username: str, professor_key: str, limit: int = 10
+    ) -> list[dict]:
+        """
+        Retrieve historical memory entries for a specific professor.
+
+        Args:
+            username: Username.
+            professor_key: The group_key used when calling append_memory
+                           (e.g., "professor:Hubert Chan::The University of Hong Kong").
+            limit: Maximum number of entries to return (most recent first).
+
+        Returns:
+            List of memory dicts, newest first.
+        """
+        user_info = self.get_user_info(username)
+        if not user_info:
+            return []
+
+        # Keys are stored as "<group_key>@<timestamp>" (current) or
+        # "<group_key>:<timestamp>" (legacy) or exact "<group_key>".
+        # Match all three variants so historic entries are included.
+        conn = sqlite3.connect(str(self.accounts_db_path))
+        try:
+            cursor = conn.execute(
+                """
+                SELECT memory_type, memory_key, memory_value, created_at
+                FROM user_memory
+                WHERE user_id = ?
+                  AND (
+                    memory_key LIKE ?    -- current: key@timestamp
+                    OR memory_key LIKE ? -- legacy:  key:timestamp
+                    OR memory_key = ?    -- exact match
+                  )
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (
+                    user_info["id"],
+                    f"{professor_key}@%",
+                    f"{professor_key}:%",
+                    professor_key,
+                    limit,
+                ),
+            )
+            return [
+                {
+                    "memory_type": row[0],
+                    "memory_key": row[1],
+                    "memory_value": row[2],
+                    "created_at": row[3],
+                }
+                for row in cursor.fetchall()
+            ]
+        finally:
+            conn.close()
+
+    def delete_professor_memories(self, username: str, professor_key: str) -> int:
+        """Delete all memory entries that belong to a professor group_key.
+
+        Handles all historic key formats:
+          - "<professor_key>@<timestamp>"  (current format, @-separated)
+          - "<professor_key>:<timestamp>"  (legacy format, :-separated)
+          - "<professor_key>"              (exact key, no suffix — edge case)
+
+        Args:
+            username: Username.
+            professor_key: The group_key, e.g.
+                "professor:Hubert Chan::The University of Hong Kong".
+
+        Returns:
+            Number of rows deleted.
+        """
+        user_info = self.get_user_info(username)
+        if not user_info:
+            return 0
+        conn = sqlite3.connect(str(self.accounts_db_path))
+        try:
+            cur = conn.execute(
+                """
+                DELETE FROM user_memory
+                WHERE user_id = ?
+                  AND (
+                    memory_key LIKE ?    -- current format: key@timestamp
+                    OR memory_key LIKE ? -- legacy format:  key:timestamp
+                    OR memory_key = ?    -- exact match (no suffix)
+                  )
+                """,
+                (
+                    user_info["id"],
+                    f"{professor_key}@%",   # current
+                    f"{professor_key}:%",   # legacy
+                    professor_key,          # exact
+                ),
+            )
+            conn.commit()
+            return cur.rowcount
+        except Exception as e:
+            logger.error(f"delete_professor_memories failed: {e}")
+            return 0
         finally:
             conn.close()
 
@@ -375,3 +547,103 @@ class UserManager:
             c if c.isalnum() or c in "-_" else "_" for c in username
         )
         return config.USERS_DATA_DIR / safe_name
+
+    # ------------------------------------------------------------------
+    # Resume file management
+    # ------------------------------------------------------------------
+
+    def get_user_resume_dir(self, username: str) -> Path:
+        """Return the directory where user resumes are stored.
+
+        The directory will be created if it does not already exist.
+        """
+        user_dir = self._get_user_dir(username)
+        resume_dir = user_dir / "resumes"
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        return resume_dir
+
+    def save_resume(self, username: str, file_bytes: bytes, filename: str) -> Path:
+        """Save an uploaded resume file for the given user.
+
+        Args:
+            username: Username owning the file.
+            file_bytes: Raw bytes of the file.
+            filename: Original filename provided by the uploader.
+
+        Returns:
+            Path to the saved file.
+        """
+        resume_dir = self.get_user_resume_dir(username)
+        # include timestamp to avoid collisions
+        safe_name = "".join(c for c in filename if c.isalnum() or c in ".-_" )
+        dest = resume_dir / f"{int(datetime.now().timestamp())}_{safe_name}"
+        with open(dest, "wb") as f:
+            f.write(file_bytes)
+        # New file invalidates the existing parse cache
+        self._invalidate_resume_cache(username)
+        return dest
+
+    def list_resumes(self, username: str) -> list[Path]:
+        """List saved resume file paths for a user (excludes cache files)."""
+        resume_dir = self.get_user_resume_dir(username)
+        return sorted(p for p in resume_dir.glob("*") if p.name != "_resume_cache.json")
+
+    def delete_resume(self, username: str, filename: str) -> bool:
+        """Delete a resume file by name. Returns True if removed."""
+        resume_dir = self.get_user_resume_dir(username)
+        target = resume_dir / filename
+        if target.exists():
+            target.unlink()
+            self._invalidate_resume_cache(username)
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Resume parse cache
+    # ------------------------------------------------------------------
+
+    def _get_resume_cache_path(self, username: str) -> Path:
+        """Return the path to the resume parse cache JSON file."""
+        return self.get_user_resume_dir(username) / "_resume_cache.json"
+
+    def _invalidate_resume_cache(self, username: str) -> None:
+        """Delete the resume parse cache file for the user."""
+        cache_path = self._get_resume_cache_path(username)
+        try:
+            if cache_path.exists():
+                cache_path.unlink()
+                logger.info(f"Resume cache invalidated for user: {username}")
+        except Exception as e:
+            logger.warning(f"Failed to invalidate resume cache for {username}: {e}")
+
+    def get_cached_resume_data(self, username: str) -> Optional[dict]:
+        """Load cached parsed resume data for the user.
+
+        Returns the cached dict if the cache file exists and is valid,
+        otherwise returns None.
+        """
+        cache_path = self._get_resume_cache_path(username)
+        try:
+            if cache_path.exists():
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                logger.info(f"Loaded resume cache for user: {username}")
+                return data
+        except Exception as e:
+            logger.warning(f"Failed to read resume cache for {username}: {e}")
+        return None
+
+    def save_cached_resume_data(self, username: str, resume_data: dict) -> None:
+        """Persist parsed resume data as a JSON cache file.
+
+        Args:
+            username: Username owning the cache.
+            resume_data: Parsed resume dict (output of ResumeParser).
+        """
+        cache_path = self._get_resume_cache_path(username)
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(resume_data, f, ensure_ascii=False, indent=2)
+            logger.info(f"Saved resume cache for user: {username}")
+        except Exception as e:
+            logger.warning(f"Failed to save resume cache for {username}: {e}")

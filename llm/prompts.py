@@ -39,17 +39,19 @@ provided web page content. Return ONLY a valid JSON object with these fields:
 {{
     "name": "Full name of the professor",
     "title": "Academic title (e.g., Assistant Professor, Associate Professor, Full Professor)",
-    "department": "Department name",
-    "university": "University / Institution name",
-    "lab": "Lab or research group name",
+    "department": "Department name at the professor's CURRENT institution",
+    "university": "The professor's CURRENT employer / institution (where they work NOW, NOT where they did their PhD or postdoc). E.g. if the text says 'assistant professor at University of Hong Kong' and 'received PhD from Georgia Tech', the university is 'The University of Hong Kong'.",
+    "university_location": "City and country/state of the CURRENT institution (e.g., Hong Kong; Cambridge, MA, USA)",
+    "lab": "Lab or research group name (e.g., MIT CSAIL, Stanford AI Lab)",
     "contact_email": "Email address",
-    "personal_website": "Personal website URL",
+    "homepage": "Professor's personal academic homepage URL (e.g. https://i.cs.hku.hk/~pun/) — self-maintained personal site",
+    "personal_website": "University staff profile page URL (e.g. https://www.cs.hku.hk/people/academic-staff/pun) — university-managed staff page",
     "cv_link": "CV / Resume link",
-    "research_areas": "Comma-separated research areas",
-    "academic_interest": "Research interests or topics they are working on",
-    "join_date": "When they joined the current institution",
-    "undergrad_school": "Undergraduate institution",
-    "grad_school": "Graduate / PhD / Postdoc institution(s)",
+    "research_areas": "Comma-separated research areas (short keywords/topics)",
+    "academic_interest": "A 2-3 sentence description of the professor's specific research interests and current focus",
+    "join_date": "Year when they joined the current institution (e.g., 2018)",
+    "undergrad_school": "Undergraduate institution (where they did their bachelor's degree)",
+    "grad_school": "Graduate / PhD institution(s) — where they obtained their PhD or Master's degree BEFORE joining the current institution. E.g. 'Georgia Institute of Technology (PhD)'",
     "linkedin_url": "LinkedIn profile URL",
     "twitter_url": "Twitter / X profile URL",
     "researchgate_url": "ResearchGate profile URL",
@@ -57,12 +59,85 @@ provided web page content. Return ONLY a valid JSON object with these fields:
     "student_info": "Any information about current students or lab members"
 }}
 
+IMPORTANT RULES for university vs grad_school:
+- "university" = where the professor is CURRENTLY employed as faculty (professor/lecturer/researcher).
+- "grad_school" = where the professor received their PhD/Master's, which is typically mentioned as "received PhD from X" or "before joining Y, completed PhD at X".
+- A phrase like "PhD Georgia Institute of Technology" or "received his Ph.D. from Georgia Tech" means Georgia Tech goes into "grad_school", NOT "university".
+- If the page says "assistant/associate/full professor at University X", that X is the "university".
+
 For any field where information is not available, use "N/A".
 
 Web page content:
 ---
 {page_content}
 ---"""
+
+# ============================================================
+# Validate + Extract (used by the new Research-from-URL pipeline)
+# ============================================================
+
+EXTRACT_AND_VALIDATE_PROFESSOR_INFO = """You are given three inputs:
+
+1. **EXTRACTED DATA** — structured fields already extracted from a professor's \
+web page by automated HTML parsing.
+2. **FIELD RELIABILITY** — the parsing engine's self-assessed confidence level \
+for each field ("high" / "medium" / "low").  Pay extra attention to \
+"low"-reliability fields.
+3. **RAW PAGE TEXT** — the original page content.
+
+Perform TWO tasks:
+
+**A. VALIDATE** every extracted field against the raw page text:
+- For "low"-reliability fields: carefully verify.  Correct the value if it is \
+wrong, nonsensical, or does not match the page content.  Common problems \
+include: name containing navigation text or garbage, university not matching \
+the page, email with an invalid format, lab name concatenated from menu items.
+- For "medium"-reliability fields: quick sanity check.  Correct only if \
+clearly wrong.
+- For "high"-reliability fields: trust the value unless it is *obviously* \
+contradicted by the page text.
+
+**B. FILL** any field that is empty or "N/A" by extracting the information \
+from the raw page text.
+
+Return ONLY a valid JSON object with ALL of the following fields.  \
+For fields that passed validation, keep the original value.  \
+For corrected fields, use the corrected value.  \
+For newly extracted fields, provide the extracted value.  \
+For fields where no information is available, use "N/A".
+
+{{
+    "name": "Full name of the professor",
+    "title": "Academic title (e.g., Assistant Professor)",
+    "department": "Department name at current institution",
+    "university": "Current employer institution (where they work NOW, not PhD school)",
+    "university_location": "City and country of the current institution",
+    "lab": "Lab or research group name",
+    "contact_email": "Email address",
+    "homepage": "Personal academic homepage URL (self-maintained)",
+    "personal_website": "University staff profile page URL",
+    "cv_link": "CV / Resume link",
+    "research_areas": "Comma-separated research areas",
+    "academic_interest": "2-3 sentence description of specific research interests",
+    "join_date": "Year joined current institution",
+    "undergrad_school": "Undergraduate institution",
+    "grad_school": "Graduate / PhD institution(s)",
+    "linkedin_url": "LinkedIn profile URL",
+    "twitter_url": "Twitter / X profile URL",
+    "researchgate_url": "ResearchGate profile URL",
+    "accepting_students": "Yes/No/Unknown",
+    "student_info": "Information about current students or lab members"
+}}
+
+FIELD RELIABILITY:
+{reliability}
+
+EXTRACTED DATA:
+{extracted_data}
+
+RAW PAGE TEXT:
+{page_content}
+"""
 
 EXTRACT_STUDENT_NATIONALITIES = """Analyze the following list of student/lab member names and \
 estimate the most likely nationalities based on name patterns. This is for understanding the \

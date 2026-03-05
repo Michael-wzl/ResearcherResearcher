@@ -170,6 +170,109 @@ class WebSearchCollector(BaseCollector):
                 return url
         return None
 
+    def find_university_location(self, university: str) -> Optional[str]:
+        """
+        Search for the city/country location of a university.
+
+        Args:
+            university: University/institution name.
+
+        Returns:
+            Location string (e.g. "Cambridge, MA, USA"), or None.
+        """
+        if not university or university == "N/A":
+            return None
+
+        query = f"{university} location city country"
+        results = self.search(query, max_results=3)
+
+        # Try to extract location from snippets using common patterns
+        import re
+        location_patterns = [
+            # "located in Cambridge, Massachusetts"
+            r"located\s+in\s+([\w\s,]+(?:USA|US|UK|Canada|China|Germany|France|Australia|Japan|Korea|Singapore|Switzerland|Netherlands|Sweden|Denmark|Norway|Finland|Italy|Spain|India|Brazil|Israel|Austria|Belgium|Taiwan|Hong Kong)[\w\s,]*)",
+            # "Cambridge, Massachusetts, United States"
+            r"([A-Z][a-z]+(?:\s[A-Z][a-z]+)*,\s*[A-Z][a-z]+(?:\s[A-Z][a-z]+)*(?:,\s*(?:USA|US|United States|UK|United Kingdom|Canada|China|Germany|France|Australia|Japan|South Korea|Singapore|Switzerland|Netherlands|Sweden|Denmark|Norway|Finland|Italy|Spain|India|Brazil|Israel|Austria|Belgium|Taiwan|Hong Kong))?)",
+        ]
+
+        for r in results:
+            snippet = r.get("snippet", "") + " " + r.get("title", "")
+            for pattern in location_patterns:
+                match = re.search(pattern, snippet, re.IGNORECASE)
+                if match:
+                    location = match.group(1).strip().rstrip(",")
+                    if len(location) > 3:
+                        return location
+        return None
+
+    def find_lab(self, name: str, university: str = "") -> Optional[str]:
+        """
+        Search for a professor's lab or research group name.
+
+        Args:
+            name: Professor's name.
+            university: University/institution name.
+
+        Returns:
+            Lab name string, or None.
+        """
+        query = f'{name} {university} research lab group'.strip()
+        results = self.search(query, max_results=5)
+
+        import re
+        lab_patterns = [
+            r"([A-Z][\w\s]+(?:Lab(?:oratory)?|Group|Center|Centre|Institute|Team|Project))",
+            r"(?:directs?|leads?|heads?|runs?)\s+(?:the\s+)?([A-Z][\w\s]+(?:Lab(?:oratory)?|Group|Center|Centre))",
+        ]
+
+        for r in results:
+            snippet = r.get("snippet", "") + " " + r.get("title", "")
+            for pattern in lab_patterns:
+                match = re.search(pattern, snippet)
+                if match:
+                    lab = match.group(1).strip()
+                    # Filter out overly generic matches
+                    if len(lab) > 5 and len(lab) < 100:
+                        return lab
+        return None
+
+    def find_join_date(self, name: str, university: str = "") -> Optional[str]:
+        """
+        Search for the year a professor joined their current institution.
+
+        Args:
+            name: Professor's name.
+            university: University/institution name.
+
+        Returns:
+            Year string (e.g. "2015"), or None.
+        """
+        query = f'{name} {university} joined faculty year'.strip()
+        results = self.search(query, max_results=3)
+
+        import re
+        join_patterns = [
+            r"joined\s+(?:the\s+)?(?:faculty|department|university|institute|school)?\s*(?:in\s+)?(\d{4})",
+            r"(?:faculty|professor|member)\s+since\s+(\d{4})",
+            r"(?:joined|appointed)\s+[\w\s]+\s+in\s+(\d{4})",
+            r"(?:arrived|started)\s+(?:at|in)\s+[\w\s]+\s+in\s+(\d{4})",
+        ]
+
+        current_year = 2026
+        for r in results:
+            snippet = r.get("snippet", "")
+            for pattern in join_patterns:
+                match = re.search(pattern, snippet, re.IGNORECASE)
+                if match:
+                    year = match.group(1)
+                    try:
+                        yr = int(year)
+                        if 1970 <= yr <= current_year:
+                            return year
+                    except ValueError:
+                        continue
+        return None
+
     def fill_missing_fields(
         self, current_data: dict, name: str, university: str = ""
     ) -> dict:
@@ -203,22 +306,39 @@ class WebSearchCollector(BaseCollector):
             if url:
                 result["researchgate_url"] = url
 
-        if not current_data.get("personal_website") or current_data["personal_website"] == "N/A":
-            url = self.find_homepage(name, university)
-            if url:
-                result["personal_website"] = url
+        if not current_data.get("homepage") or current_data["homepage"] == "N/A":
+            if not current_data.get("personal_website") or current_data["personal_website"] == "N/A":
+                url = self.find_homepage(name, university)
+                if url:
+                    result["homepage"] = url
 
         if not current_data.get("cv_link") or current_data["cv_link"] == "N/A":
             url = self.find_cv(name, university)
             if url:
                 result["cv_link"] = url
 
+        if not current_data.get("university_location") or current_data["university_location"] == "N/A":
+            loc = self.find_university_location(university)
+            if loc:
+                result["university_location"] = loc
+
+        if not current_data.get("lab") or current_data["lab"] == "N/A":
+            lab = self.find_lab(name, university)
+            if lab:
+                result["lab"] = lab
+
+        if not current_data.get("join_date") or current_data["join_date"] == "N/A":
+            jd = self.find_join_date(name, university)
+            if jd:
+                result["join_date"] = jd
+
         return result
 
     def _search_duckduckgo(self, query: str, max_results: int) -> list[dict]:
         """Search using DuckDuckGo."""
         try:
-            from duckduckgo_search import DDGS
+            # ddgs is the maintained successor to duckduckgo_search
+            from ddgs import DDGS
 
             results = []
             with DDGS() as ddgs:
@@ -229,12 +349,12 @@ class WebSearchCollector(BaseCollector):
                         "snippet": r.get("body", ""),
                     })
 
-            logger.info(f"DuckDuckGo: {len(results)} results for: {query[:60]}")
+            logger.info(f"DuckDuckGo (ddgs): {len(results)} results for: {query[:60]}")
             return results
 
         except ImportError:
             logger.error(
-                "duckduckgo_search not installed. Run: pip install duckduckgo-search"
+                "ddgs (duckduckgo) not installed. Run: pip install ddgs"
             )
             return []
         except Exception as e:

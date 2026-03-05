@@ -145,6 +145,10 @@ class SemanticScholarCollector(BaseCollector):
         if not author_id:
             return result
 
+        # include the name in the result for convenience/search
+        if author.get("name"):
+            result["name"] = author["name"]
+
         # Basic info from search
         result["h_index"] = str(author.get("hIndex", "N/A"))
         result["total_citations"] = str(author.get("citationCount", "N/A"))
@@ -153,11 +157,16 @@ class SemanticScholarCollector(BaseCollector):
         )
 
         if author.get("homepage"):
-            result["personal_website"] = author["homepage"]
+            result["homepage"] = author["homepage"]
 
+        # Semantic Scholar affiliations come from paper metadata and may list
+        # a PhD institution rather than the professor's CURRENT employer.
+        # We record it separately so the researcher pipeline can use it as a
+        # low-confidence hint, but it will NOT overwrite a university value
+        # that was provided externally or found from a more reliable source.
         affiliations = author.get("affiliations", [])
         if affiliations:
-            result["university"] = affiliations[0]
+            result["_s2_affiliation"] = affiliations[0]   # hint only, not authoritative
 
         # Step 2: Get papers
         papers = self.get_author_papers(author_id, limit=20)

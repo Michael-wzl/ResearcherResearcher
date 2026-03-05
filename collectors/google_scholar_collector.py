@@ -29,8 +29,10 @@ class GoogleScholarCollector(BaseCollector):
         """Lazy-load the scholarly library."""
         if self._scholarly is None:
             try:
-                import scholarly as scholarly_lib
-                self._scholarly = scholarly_lib
+                # scholarly provides network calls that can be slow or blocked.
+                # Import lazily and allow retry logic in callers.
+                from scholarly import scholarly as scholarly_obj
+                self._scholarly = scholarly_obj
                 logger.info("scholarly library loaded successfully")
             except ImportError:
                 logger.error(
@@ -64,36 +66,59 @@ class GoogleScholarCollector(BaseCollector):
         if cached:
             return cached
 
-        try:
-            query = f"{name} {affiliation}".strip() if affiliation else name
-            search_query = scholarly.search_author(query)
-            author = next(search_query, None)
+        import time
+        import random
 
-            if author is None:
-                logger.info(f"No Google Scholar results for: {query}")
+        query = f"{name} {affiliation}".strip() if affiliation else name
+
+        # Retry loop: scholarly can be flaky or blocked by Google. Use a small
+        # number of retries with exponential backoff and jitter.
+        max_attempts = 3
+        backoff_base = 1.5
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                search_query = scholarly.search_author(query)
+                author = next(search_query, None)
+
+                if author is None:
+                    logger.info(f"No Google Scholar results for: {query}")
+                    return None
+
+                # Respect rate limiter before fill
+                self.rate_limiter.wait()
+                # Fill in the author details (may perform additional network calls)
+                author = scholarly.fill(author)
+
+                # Convert to a serializable dict
+                author_data = self._author_to_dict(author)
+
+                # Cache the result
+                self.cache.set(cache_key, author_data)
+
+                logger.info(
+                    f"Found author on Google Scholar: {author_data.get('name')}"
+                )
+                return author_data
+
+            except StopIteration:
+                logger.info(f"No Google Scholar results for: {name}")
                 return None
-
-            # Fill in the author details
-            self.rate_limiter.wait()
-            author = scholarly.fill(author)
-
-            # Convert to a serializable dict
-            author_data = self._author_to_dict(author)
-
-            # Cache the result
-            self.cache.set(cache_key, author_data)
-
-            logger.info(
-                f"Found author on Google Scholar: {author_data.get('name')}"
-            )
-            return author_data
-
-        except StopIteration:
-            logger.info(f"No Google Scholar results for: {name}")
-            return None
-        except Exception as e:
-            logger.error(f"Google Scholar search failed for '{name}': {e}")
-            return None
+            except Exception as e:
+                logger.warning(
+                    "Google Scholar attempt %d/%d failed for '%s': %s",
+                    attempt,
+                    max_attempts,
+                    name,
+                    e,
+                )
+                if attempt == max_attempts:
+                    logger.error(f"Google Scholar search failed for '{name}': {e}")
+                    return None
+                # Exponential backoff with jitter
+                sleep_time = backoff_base ** attempt + random.uniform(0, 1.0)
+                logger.info(f"Retrying Google Scholar in {sleep_time:.1f}s...")
+                time.sleep(sleep_time)
 
     def collect_professor_data(
         self, name: str, university: str = ""
@@ -139,7 +164,7 @@ class GoogleScholarCollector(BaseCollector):
             result["_affiliation"] = author["affiliation"]
 
         if author.get("homepage"):
-            result["personal_website"] = author["homepage"]
+            result["homepage"] = author["homepage"]
 
         # Process publications
         publications = author.get("publications", [])

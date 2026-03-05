@@ -14,7 +14,7 @@ lxml>=5.0.0
 scholarly>=1.7.0
 
 # Web search
-duckduckgo-search>=4.0.0
+ddgs>=0.3.0
 
 # Optional: SerpAPI for Google search
 google-search-results>=2.4.0
@@ -34,6 +34,9 @@ bcrypt>=4.1.0
 # Utilities
 python-dotenv>=1.0.0
 tenacity>=8.2.0
+
+# Interactive grid for table display (optional but recommended)
+streamlit-aggrid>=0.4.0
 
 # Testing
 pytest>=7.4.0

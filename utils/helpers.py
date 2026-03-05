@@ -162,13 +162,41 @@ def normalize_professor_name(name: str) -> str:
     """
     if not name:
         return ""
-    # Remove titles
-    prefixes = ["Prof.", "Professor", "Dr.", "Mr.", "Ms.", "Mrs."]
     cleaned = name.strip()
-    for prefix in prefixes:
-        if cleaned.lower().startswith(prefix.lower()):
-            cleaned = cleaned[len(prefix):].strip()
-    # Title case
+    # Remove common prefixes/titles at the start (Prof., Dr., etc.)
+    cleaned = re.sub(r'^(?:prof(?:essor)?\.?|dr\.?|mr\.?|ms\.?|mrs\.?|miss\.?|prof)\s+', '', cleaned, flags=re.IGNORECASE)
+
+    # Remove parenthetical content and trailing descriptors like building/room codes
+    # e.g. "(on leave)", "CB-403", "Room 123", "Dept. of ..."
+    cleaned = re.sub(r"\(.*?\)", "", cleaned)
+    cleaned = re.sub(r"\b[A-Z]{1,4}-\d{1,4}\b", "", cleaned)  # building-room like CB-403
+    cleaned = re.sub(r"\bRoom\s*\d{1,4}\b", "", cleaned, flags=re.IGNORECASE)
+
+    # Remove common academic suffixes / job titles that may appear after the name
+    suffix_patterns = [
+        r"\b(?:Assistant|Associate|Full|Emeritus|Adjunct|Visiting|Senior|Junior|Distinguished)\s+Professor\b",
+        r"\b(?:Assistant|Associate|Senior|Lecturer|Research)\b",
+        r"\bProfessor\b",
+        r"\bFaculty\b",
+    ]
+    for pat in suffix_patterns:
+        cleaned = re.sub(pat, '', cleaned, flags=re.IGNORECASE)
+
+    # Remove extra separators and stray punctuation
+    cleaned = re.sub(r"[-|—|–|·]+", ' ', cleaned)
+    cleaned = re.sub(r"[\/:]+", ' ', cleaned)
+    cleaned = re.sub(r"\s+", ' ', cleaned).strip()
+
+    # If the name contains a comma (e.g. "CHOW, Ka Ho"), preserve its case for surname-first forms
+    if ',' in cleaned:
+        parts = [p.strip() for p in cleaned.split(',') if p.strip()]
+        if len(parts) >= 2:
+            surname = parts[0]
+            given = parts[1]
+            # Preserve surname as-is (often uppercase on pages), title-case the given names
+            return f"{surname}, {given.title()}"
+
+    # Fallback: return title-cased cleaned string
     return cleaned.title()
 
 
@@ -227,3 +255,5 @@ def setup_logging(level: str = "INFO"):
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    # return the root logger for convenience/tests
+    return logging.getLogger()
