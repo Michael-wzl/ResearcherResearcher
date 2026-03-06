@@ -12,6 +12,7 @@ lxml>=5.0.0
 
 # Google Scholar
 scholarly>=1.7.0
+httpx[socks]>=0.27.0  # SOCKS5 proxy support for scholarly (needed when ALL_PROXY=socks5h://...)
 
 # Web search
 ddgs>=0.3.0

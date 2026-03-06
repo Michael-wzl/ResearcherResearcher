@@ -109,10 +109,22 @@ class ProfessorResearcher:
         if homepage_url and homepage_url != "N/A":
             record["homepage"] = homepage_url
 
+        # Progress numbering helper: each call increments a step counter and
+        # prefixes the message with the current step number. We intentionally
+        # omit any hardcoded total because the exact number of messages varies
+        # depending on which branches of the workflow are executed (staff page
+        # present, personal homepage, scholar successes, etc.). Displaying a
+        # misleading total such as "1/10" when only five steps occur would
+        # confuse the user.  Simply showing "1" (or "Step 1") gives a clear
+        # indication of forward motion without promising an arbitrary endpoint.
+        step_counter = {"count": 0}
+
         def update_progress(msg: str):
+            step_counter["count"] += 1
+            numbered = f"{step_counter['count']} {msg}"
             if progress_callback:
-                progress_callback(msg)
-            logger.info(msg)
+                progress_callback(numbered)
+            logger.info(numbered)
 
         # Step 1: Semantic Scholar (fast, reliable API)
         update_progress(f"Searching Semantic Scholar for {name}...")
@@ -445,10 +457,17 @@ class ProfessorResearcher:
         if personal_homepage:
             record["homepage"] = personal_homepage
 
+        # Progress numbering for research_from_url path. Similar to
+        # ``research_professor`` this simply prefixes messages with a step
+        # counter; no total is shown because the number of messages varies.
+        step_counter = {"count": 0}
+
         def update_progress(msg: str):
+            step_counter["count"] += 1
+            numbered = f"{step_counter['count']} {msg}"
             if progress_callback:
-                progress_callback(msg)
-            logger.info(msg)
+                progress_callback(numbered)
+            logger.info(numbered)
 
         # Helper: merge source data into record, only filling empty fields.
         # Fields in *protected* are never overwritten.

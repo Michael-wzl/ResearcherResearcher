@@ -161,7 +161,7 @@ class TestAppSidebar(unittest.TestCase):
 
         # simulate the single export button pressing
         def fake_button(label, **kwargs):
-            if label == "📥 Export to Excel":
+            if label == "📥 Export All to Excel":
                 return True
             return False
         st.button = fake_button

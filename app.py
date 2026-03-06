@@ -604,21 +604,27 @@ def show_research_from_url_page():
         st.session_state.research_exception = None
         st.session_state.research_running = True
 
-        # background worker
-        def _bg_worker(univ, staff, personal, prof_name, resume, out_lang):
+        # Pre-build all objects in the main thread — background threads cannot
+        # access st.session_state (no ScriptRunContext).
+        _researcher = get_researcher()
+        _cancel_ev = cancel_event
+        # Use plain Python containers for cross-thread communication.
+        # The main thread reads these containers on each rerun.
+        _progress_list: list = []   # worker appends progress strings here
+        _result_box: dict = {}      # worker writes: {"results": [...]} or {"error": "..."}
+        st.session_state["progress_messages"] = _progress_list
+        st.session_state["_result_box"] = _result_box
+
+        # background worker — receives everything it needs as plain arguments,
+        # never touches st.session_state directly.
+        def _bg_worker(researcher, univ, staff, personal, prof_name, resume, out_lang,
+                       cancel_ev, progress_list, result_box):
+            def _progress(msg: str):
+                progress_list.append(msg)
+                if cancel_ev.is_set():
+                    raise OperationCancelled("User requested stop.")
+
             try:
-                researcher = get_researcher()
-
-                def _progress(msg: str):
-                    # append progress message into session state (thread-safe via list replacement)
-                    msgs = st.session_state.get("progress_messages") or []
-                    msgs = msgs + [msg]
-                    st.session_state["progress_messages"] = msgs
-                    # cooperative cancellation
-                    ev = st.session_state.get("cancel_event")
-                    if ev and ev.is_set():
-                        raise OperationCancelled("User requested stop.")
-
                 results = researcher.research_from_url(
                     university_url=univ,
                     staff_website=staff,
@@ -628,50 +634,71 @@ def show_research_from_url_page():
                     output_language=out_lang,
                     progress_callback=_progress,
                 )
-                st.session_state["research_results"] = results
+                result_box["results"] = results
             except OperationCancelled as oc:
-                st.session_state["research_exception"] = str(oc)
+                result_box["error"] = str(oc)
             except Exception as e:
-                st.session_state["research_exception"] = str(e)
+                result_box["error"] = str(e)
                 logger.error(f"Background URL research failed: {e}", exc_info=True)
             finally:
-                st.session_state["research_running"] = False
+                result_box["done"] = True
 
         # submit background job
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         future = executor.submit(
             _bg_worker,
+            _researcher,
             university_url.strip(),
             staff_website.strip(),
             personal_homepage.strip(),
             professor_name.strip(),
             st.session_state.resume_data,
             get_output_language(),
+            _cancel_ev,
+            _progress_list,
+            _result_box,
         )
         st.session_state.research_future = future
         st.session_state.research_executor = executor
 
         # trigger a rerun so UI shows the running state (Stop button, progress)
-        st.experimental_rerun()
+        st.rerun()
 
-    # If a background job is running, show Stop button and live progress
+    # If a background job is running, show Stop button and live progress.
+    # Poll the shared _result_box; when done, transfer results to session_state
+    # and rerun once more to render the results section below.
     if st.session_state.research_running:
-        st.markdown("---")
-        stop_col, prog_col = st.columns([1, 4])
-        with stop_col:
-            if st.button("⏹️ Stop", use_container_width=True):
-                ev = st.session_state.get("cancel_event")
-                if ev:
-                    ev.set()
-                    st.info("Stop requested — attempting to cancel. This may take a moment.")
-        with prog_col:
-            msgs = st.session_state.get("progress_messages") or []
-            if msgs:
-                for m in msgs[-20:]:
-                    st.write(m)
-            else:
-                st.info("Research started — progress messages will appear here.")
-        st.stop()
+        result_box = st.session_state.get("_result_box") or {}
+        if result_box.get("done"):
+            # Job finished — move results into session_state and stop running flag
+            st.session_state.research_running = False
+            if "results" in result_box:
+                st.session_state["research_results"] = result_box["results"]
+            if "error" in result_box:
+                st.session_state["research_exception"] = result_box["error"]
+            st.session_state.pop("_result_box", None)
+            st.rerun()
+        else:
+            # Still running — show Stop button and progress, then auto-refresh
+            st.markdown("---")
+            stop_col, prog_col = st.columns([1, 4])
+            with stop_col:
+                if st.button("⏹️ Stop", use_container_width=True):
+                    ev = st.session_state.get("cancel_event")
+                    if ev:
+                        ev.set()
+                        st.info("Stop requested — attempting to cancel. This may take a moment.")
+            with prog_col:
+                msgs = st.session_state.get("progress_messages") or []
+                if msgs:
+                    for m in msgs[-20:]:
+                        st.write(m)
+                else:
+                    st.info("Research started — progress messages will appear here.")
+            # Auto-refresh every 2 seconds to pick up new progress / completion
+            import time as _time
+            _time.sleep(2)
+            st.rerun()
 
     # If background job finished, display results or error
     if not st.session_state.research_running and st.session_state.get("research_results") is not None:
@@ -690,14 +717,12 @@ def show_research_from_url_page():
                         resolved_professor_name=_prof_name,
                         resolved_university=_prof_uni,
                     )
-            st.session_state.progress_messages = st.session_state.get("progress_messages", [])
         else:
             st.warning("No professors found. Try a different URL.")
 
     if st.session_state.get("research_exception"):
         ex = st.session_state.pop("research_exception")
         st.error(f"Research failed or cancelled: {ex}")
-        st.session_state.progress_messages = st.session_state.get("progress_messages", [])
 
 
 def show_professors_page():
@@ -710,7 +735,7 @@ def show_professors_page():
     if not professors:
         st.info(
             "No professors researched yet. "
-            "Go to '🔍 Research Professor' to get started!"
+            "Go to '🔍 Research Professor or Research from URL' to get started!"
         )
         return
 
@@ -727,31 +752,6 @@ def show_professors_page():
         )
     with col3:
         st.markdown("")  # placeholder for alignment
-
-    # If the user initiated a clear-all flow, ask for explicit confirmation
-    if st.session_state.get("clear_confirm"):
-        st.warning("This will permanently delete ALL professor records for your user. This action cannot be undone.")
-        cc, cd = st.columns([1, 1])
-        with cc:
-            if st.button("Confirm delete all", key="confirm_clear"):
-                try:
-                    deleted = dm.delete_all_professors()
-                    st.success(f"Deleted {deleted} professor records.")
-                    # reset selection and any related session state
-                    if "selected_prof_id" in st.session_state:
-                        del st.session_state["selected_prof_id"]
-                    st.session_state.pop("_aggrid_last_sel_id", None)
-                    st.session_state.pop("_aggrid_prev_sel_id", None)
-                    st.session_state["_prof_render"] = 0
-                    st.session_state.clear_confirm = False
-                    # reload page to reflect cleared data
-                    st.experimental_rerun()
-                except Exception as e:
-                    st.error(f"Failed to delete records: {e}")
-        with cd:
-            if st.button("Cancel", key="cancel_clear"):
-                st.session_state.clear_confirm = False
-                st.experimental_rerun()
 
     # a short note above the table explaining export contains all fields
     st.markdown(
@@ -883,6 +883,29 @@ def show_professors_page():
     with btn_col4:
         if st.button("🗑️ Clear All", use_container_width=True, key="clear_all_btn"):
             st.session_state.clear_confirm = True
+
+    # Clear All confirmation dialog — rendered immediately after the button row
+    if st.session_state.get("clear_confirm"):
+        st.warning("⚠️ This will permanently delete ALL professor records. This action cannot be undone.")
+        cc, cd = st.columns([1, 1])
+        with cc:
+            if st.button("✅ Confirm delete all", key="confirm_clear", type="primary"):
+                try:
+                    deleted = dm.delete_all_professors()
+                    st.success(f"Deleted {deleted} professor records.")
+                    if "selected_prof_id" in st.session_state:
+                        del st.session_state["selected_prof_id"]
+                    st.session_state.pop("_aggrid_last_sel_id", None)
+                    st.session_state.pop("_aggrid_prev_sel_id", None)
+                    st.session_state["_prof_render"] = 0
+                    st.session_state.clear_confirm = False
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Failed to delete records: {e}")
+        with cd:
+            if st.button("❌ Cancel", key="cancel_clear"):
+                st.session_state.clear_confirm = False
+                st.rerun()
     
     # Handle export
     if export_clicked:
